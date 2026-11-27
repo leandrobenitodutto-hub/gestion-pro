@@ -1995,6 +1995,22 @@
         <option value="banco">🏦 Banco</option>
       </select>
     </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="form-group">
+        <label>Categoría</label>
+        <select id="retiro-socio-cat" onchange="fillRetiroSubcat()"></select>
+      </div>
+      <div class="form-group">
+        <label>Subcategoría</label>
+        <select id="retiro-socio-subcat"></select>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>Proveedor (opcional)</label>
+      <select id="retiro-socio-prov">
+        <option value="">— Sin proveedor —</option>
+      </select>
+    </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-retiro-socio')">Cancelar</button>
       <button class="btn btn-primary" onclick="confirmarRetiroSocio()">Confirmar Retiro</button>
@@ -2327,7 +2343,7 @@
 <script type="module">
 // ========================= FIREBASE CONFIG =========================
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc, collection, getDocs } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, setDoc, collection, getDocs, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyBekd8KL6oSmD2rrVza6bEmgXl3GiVgD8w",
@@ -2357,8 +2373,10 @@ async function loadFromFirebase() {
       Object.keys(state).forEach(k => {
         if (data[k] !== undefined) state[k] = data[k];
       });
+      localRev = data._rev || 0;
     }
     showLoadingOverlay(false);
+    startRealtimeSync();
     // Inicializar UI
     initFlujoMes();
     initOblPeriodo();
@@ -2421,19 +2439,130 @@ function undoLastAction() {
   showToast('↩ Acción deshecha');
 }
 
+// ── SINCRONIZACIÓN MULTI-DISPOSITIVO ───────────
+let localRev = 0;       // revisión del documento que este dispositivo tiene en memoria
+let saving = false;     // hay un guardado en curso
+let dirty = false;      // hay cambios sin confirmar en la nube
+let lastSyncToast = 0;
+
+function setSyncStatus(s) {
+  let el = document.getElementById('sync-pill');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'sync-pill';
+    el.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:9998;padding:5px 11px;border-radius:20px;font-size:11px;font-weight:700;font-family:Outfit,sans-serif;pointer-events:none;transition:opacity .4s';
+    document.body.appendChild(el);
+  }
+  const map = {
+    saving:{t:'⏳ Guardando…',bg:'rgba(240,192,64,.18)',c:'#f0c040',o:1},
+    ok:{t:'✓ Guardado en la nube',bg:'rgba(64,192,128,.15)',c:'#40c080',o:.9},
+    err:{t:'⚠ SIN GUARDAR — revisá la conexión',bg:'rgba(224,88,88,.25)',c:'#e05858',o:1}
+  };
+  const m = map[s];
+  el.textContent = m.t; el.style.background = m.bg; el.style.color = m.c; el.style.opacity = m.o;
+  if (s === 'ok') setTimeout(()=>{ if (el.textContent === m.t) el.style.opacity = 0; }, 2500);
+}
+
+// Une dos versiones del estado: lo que está en la nube + lo local. Gana lo local en ids repetidos.
+function mergeStates(remote, local) {
+  const out = {};
+  Object.keys(state).forEach(k => {
+    const r = remote[k], l = local[k];
+    if (Array.isArray(l) || Array.isArray(r)) {
+      const map = new Map();
+      (r||[]).forEach(x => map.set(x && x.id !== undefined ? x.id : JSON.stringify(x), x));
+      (l||[]).forEach(x => map.set(x && x.id !== undefined ? x.id : JSON.stringify(x), x));
+      out[k] = [...map.values()];
+    } else if (l && typeof l === 'object') {
+      out[k] = { ...(r||{}), ...l };
+    } else {
+      out[k] = l !== undefined ? l : r;
+    }
+  });
+  return out;
+}
+
+async function doSave() {
+  if (saving) return;
+  saving = true; dirty = false;
+  setSyncStatus('saving');
+  try {
+    const stateClean = JSON.parse(JSON.stringify(state));
+    let merged = null, newRev = 0;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(DOC_REF);
+      const remote = snap.exists() ? snap.data() : {};
+      const remoteRev = remote._rev || 0;
+      let out = stateClean;
+      merged = null;
+      if (remoteRev !== localRev) {
+        // Otro dispositivo guardó mientras tanto: unir en vez de pisar
+        out = mergeStates(remote, stateClean);
+        merged = out;
+      }
+      newRev = remoteRev + 1;
+      tx.set(DOC_REF, { ...out, _rev: newRev });
+    });
+    localRev = newRev;
+    if (merged) {
+      Object.keys(merged).forEach(k => { state[k] = JSON.parse(JSON.stringify(merged[k])); });
+      rerenderActivePage();
+      showToast('🔄 Se unieron cambios hechos desde otro dispositivo');
+    }
+    saving = false;
+    if (dirty) { doSave(); } else { setSyncStatus('ok'); }
+  } catch(e) {
+    console.error('Error guardando:', e);
+    saving = false; dirty = true;
+    setSyncStatus('err');
+    showToast('⚠ Error al guardar: ' + (e.message||e));
+  }
+}
+
 function save(skipSnapshot) {
   if (!skipSnapshot) snapshotForUndo();
+  dirty = true;
   clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(async () => {
-    try {
-      // Limpiar undefined de todo el state antes de guardar
-      const stateClean = JSON.parse(JSON.stringify(state));
-      await setDoc(DOC_REF, stateClean);
-    } catch(e) {
-      console.error('Error guardando:', e);
-      showToast('⚠ Error al guardar: ' + (e.message||e));
-    }
-  }, 0);
+  saveTimeout = setTimeout(doSave, 0);
+}
+
+// Reintento automático si falló (sin conexión, etc.)
+setInterval(() => { if (dirty && !saving) doSave(); }, 8000);
+window.addEventListener('online', () => { if (dirty && !saving) doSave(); });
+window.addEventListener('beforeunload', (e) => {
+  if (dirty || saving) { e.preventDefault(); e.returnValue = ''; }
+});
+
+function rerenderActivePage() {
+  const pid = document.querySelector('.page[style*="flex"], .page[style*="block"]')?.id || '';
+  ({
+    'page-dashboard': renderDashboard,
+    'page-ingresos': renderMovimientos, 'page-gastos': renderMovimientos,
+    'page-cheques': renderCheques, 'page-obligaciones': renderObligaciones,
+    'page-flujo': renderFlujo, 'page-cajas': renderCajas,
+    'page-proveedores': renderProveedores, 'page-clientes': renderClientes,
+    'page-categorias': renderCategorias,
+    'page-analisis': () => initAnalisis(),
+    'page-reporte': () => initReporte(),
+    'page-socios': () => initSocios(),
+  }[pid] || (()=>{}))();
+  updateTopbar();
+}
+
+// Escucha cambios hechos desde otros dispositivos y los aplica en vivo
+function startRealtimeSync() {
+  onSnapshot(DOC_REF, (snap) => {
+    if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+    const data = snap.data();
+    const rev = data._rev || 0;
+    if (rev <= localRev) return;          // es lo mío o más viejo
+    if (saving || dirty) return;          // tengo cambios propios: la transacción los une al guardar
+    Object.keys(state).forEach(k => { if (data[k] !== undefined) state[k] = data[k]; });
+    localRev = rev;
+    rerenderActivePage();
+    const now = Date.now();
+    if (now - lastSyncToast > 4000) { showToast('🔄 Datos actualizados desde otro dispositivo'); lastSyncToast = now; }
+  }, (err) => console.error('Sync en vivo:', err));
 }
 
 function showLoadingOverlay(show) {
@@ -3111,17 +3240,8 @@ function saveTransferencia() {
     state.transferencias.push({ id: uid(), ...data });
   }
 
-  // Guardar inmediatamente sin debounce
-  snapshotForUndo();
-  clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(async () => {
-    try {
-      await setDoc(DOC_REF, state);
-      showToast('✓ Transferencia guardada');
-    } catch(e) {
-      showToast('⚠ Error al guardar. Verificá tu conexión.');
-    }
-  }, 0);
+  save();
+  showToast('✓ Transferencia guardada');
 
   closeModal('modal-transferencia');
   renderTransferencias();
@@ -5628,6 +5748,15 @@ function toggleMovSocioTipo() {
   if (wrap) wrap.style.display = 'block';
 }
 
+function fillRetiroSubcat() {
+  const catSel = document.getElementById('retiro-socio-cat');
+  const subSel = document.getElementById('retiro-socio-subcat');
+  if (!catSel || !subSel) return;
+  const cat = state.categorias.find(c=>c.nombre===catSel.value&&c.tipo==='gasto');
+  subSel.innerHTML = '<option value="">— Sin subcategoría —</option>' +
+    (cat&&cat.subcategorias?cat.subcategorias.map(s=>`<option value="${s}">${s}</option>`).join(''):'');
+}
+
 function abrirRetiroSocio(socioId) {
   const socio = state.socios.find(s=>s.id===socioId);
   if (!socio) return;
@@ -5665,6 +5794,22 @@ function abrirRetiroSocio(socioId) {
   document.getElementById('retiro-socio-id').value = socioId;
   document.getElementById('retiro-socio-fecha').value = today();
   document.getElementById('retiro-socio-monto').value = '';
+
+  // Llenar categorías de gasto
+  const catSel = document.getElementById('retiro-socio-cat');
+  if (catSel) {
+    catSel.innerHTML = '<option value="">— Sin categoría —</option>' +
+      state.categorias.filter(c=>c.tipo==='gasto').map(c=>`<option value="${c.nombre}">${c.nombre}</option>`).join('');
+  }
+  fillRetiroSubcat();
+
+  // Llenar proveedores
+  const provSel = document.getElementById('retiro-socio-prov');
+  if (provSel) {
+    provSel.innerHTML = '<option value="">— Sin proveedor —</option>' +
+      state.proveedores.map(p=>`<option value="${p.id}">${p.nombre}</option>`).join('');
+  }
+
   openModal('modal-retiro-socio');
 }
 
@@ -5727,6 +5872,9 @@ function confirmarRetiroSocio() {
   const fecha   = document.getElementById('retiro-socio-fecha').value;
   const monto   = parseFloat(document.getElementById('retiro-socio-monto').value||0);
   const pago    = document.getElementById('retiro-socio-pago').value;
+  const cat     = document.getElementById('retiro-socio-cat')?.value || 'Retiro Socios';
+  const subcat  = document.getElementById('retiro-socio-subcat')?.value || '';
+  const provId  = document.getElementById('retiro-socio-prov')?.value || null;
 
   if (!fecha)  return alert('Ingresá la fecha');
   if (!monto)  return alert('Ingresá el monto a retirar');
@@ -5782,8 +5930,9 @@ function confirmarRetiroSocio() {
   const gastoId = uid();
   state.gastos.push({
     id: gastoId, fecha, monto, pago,
-    cat: 'Retiro Socios',
-    subcat: socio?.nombre||'',
+    cat: cat || 'Retiro Socios',
+    subcat: subcat || socio?.nombre||'',
+    provId: provId || null,
     desc: 'Retiro '+(socio?.nombre||'socio'),
     localId: null, _socioId: socioId,
   });
@@ -7029,7 +7178,7 @@ Object.assign(window, {
   onOblProvSearch, showOblProvDropdown, hideOblProvDropdown, selectOblProv,
   autocompletarDesdeCliente, fillSubcat, fillOblSubcat, fillProvSubcat, fillCliSubcat, toggleOblDia, toggleRecordatorioDias, toggleOblSocio, toggleMovSocioTipo, toggleInstancias, setInstFilter, setInstFreq,
   initSocios, renderSocios, saveSocio, editarSocio, eliminarSocio, saveMovSocio, editarMovSocio, delMovSocio,
-  abrirRetiroSocio, toggleImputacion, recalcularSaldoRetiro, recalcularTotalRetiro, confirmarRetiroSocio,
+  abrirRetiroSocio, fillRetiroSubcat, toggleImputacion, recalcularSaldoRetiro, recalcularTotalRetiro, confirmarRetiroSocio,
   toggleEstadoMovSocio, toggleOblSocio, toggleMovSocioTipo,
   cajRecalc, cajCheckGastos, cajAgregarGasto, cajEliminarGasto, cajGastoChange, cajSetMonto, cajSetDesc,
   cajCheckDepositos, cajAgregarDeposito, cajEliminarDeposito, cajSetMontoDeposito, cajSetDescDeposito, cajDepChange, renderFlujo, abrirAjusteObl, guardarAjusteObl,
