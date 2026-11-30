@@ -2368,7 +2368,8 @@ const db = getFirestore(app);
 const META_REF = doc(db, 'gestion-pro', 'data_v2');
 const LEGACY_REF = doc(db, 'gestion-pro', 'data');
 const PARTE_REF = (i) => doc(db, 'gestion-pro', 'data_v2_p' + i);
-const TAM_PARTE = 400000; // caracteres por documento (queda muy por debajo de 1 MB)
+const TAM_PARTE = 400000;
+let sinPermisoV2 = false; // true si las reglas de Firebase no permiten los documentos nuevos
 
 function partirTexto(txt) {
   const out = [];
@@ -2379,7 +2380,17 @@ function partirTexto(txt) {
 // Lee el estado completo de la nube. getFn = (ref) => getDoc(ref) o (ref) => tx.get(ref)
 async function leerRemoto(getFn, enTransaccion) {
   for (let intento = 0; intento < 4; intento++) {
-    const meta = await getFn(META_REF);
+    let meta;
+    try {
+      meta = await getFn(META_REF);
+    } catch (e) {
+      // Las reglas de Firebase todavía no permiten los documentos nuevos: se muestran los datos del documento viejo
+      if (enTransaccion || !/permission|insufficient/i.test(String(e && (e.code || e.message)))) throw e;
+      sinPermisoV2 = true;
+      const leg = await getFn(LEGACY_REF);
+      const d = leg.exists() ? leg.data() : {};
+      return { data: d, rev: d._rev || 0 };
+    }
     if (!meta.exists()) {
       const leg = await getFn(LEGACY_REF);
       const d = leg.exists() ? leg.data() : {};
@@ -2409,6 +2420,7 @@ async function loadFromFirebase() {
     });
     localRev = remoto.rev;
     showLoadingOverlay(false);
+    if (sinPermisoV2) setTimeout(() => showToast('⚠ Firebase no da permiso para el formato nuevo: hay que actualizar las reglas'), 1500);
     startRealtimeSync();
     // Inicializar UI
     initFlujoMes();
