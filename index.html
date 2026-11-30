@@ -2360,21 +2360,54 @@ const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
 // ========================= STORAGE (Firebase) =========================
-// Cada "colección" del estado se guarda como un documento en Firestore
-// Doc path: gestion-pro/data → { locales: [...], categorias: [...], ... }
-const DOC_REF = doc(db, 'gestion-pro', 'data');
+// Firestore no acepta documentos de más de 1 MB. Por eso todo el estado se guarda
+// como texto JSON partido en varios documentos:
+//   gestion-pro/data_v2        → { _rev, parts, updated }   (índice)
+//   gestion-pro/data_v2_p0..pN → { c: "<pedazo del JSON>", rev }
+// El documento viejo gestion-pro/data queda como respaldo y solo se lee si todavía no existe data_v2.
+const META_REF = doc(db, 'gestion-pro', 'data_v2');
+const LEGACY_REF = doc(db, 'gestion-pro', 'data');
+const PARTE_REF = (i) => doc(db, 'gestion-pro', 'data_v2_p' + i);
+const TAM_PARTE = 400000; // caracteres por documento (queda muy por debajo de 1 MB)
+
+function partirTexto(txt) {
+  const out = [];
+  for (let i = 0; i < txt.length; i += TAM_PARTE) out.push(txt.slice(i, i + TAM_PARTE));
+  return out.length ? out : [''];
+}
+
+// Lee el estado completo de la nube. getFn = (ref) => getDoc(ref) o (ref) => tx.get(ref)
+async function leerRemoto(getFn, enTransaccion) {
+  for (let intento = 0; intento < 4; intento++) {
+    const meta = await getFn(META_REF);
+    if (!meta.exists()) {
+      const leg = await getFn(LEGACY_REF);
+      const d = leg.exists() ? leg.data() : {};
+      return { data: d, rev: d._rev || 0 };
+    }
+    const m = meta.data();
+    const n = m.parts || 0;
+    const snaps = await Promise.all([...Array(n).keys()].map((i) => getFn(PARTE_REF(i))));
+    // Si otro dispositivo guardó justo mientras leíamos, las partes no coinciden: se vuelve a leer
+    const ok = snaps.every((sp) => sp.exists() && sp.data().rev === m._rev);
+    if (ok || enTransaccion) {
+      const txt = snaps.map((sp) => (sp.exists() ? sp.data().c || '' : '')).join('');
+      return { data: txt ? JSON.parse(txt) : {}, rev: m._rev || 0 };
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  throw new Error('No se pudo leer una versión completa de los datos, reintentá');
+}
 
 async function loadFromFirebase() {
   try {
     showLoadingOverlay(true);
-    const snap = await getDoc(DOC_REF);
-    if (snap.exists()) {
-      const data = snap.data();
-      Object.keys(state).forEach(k => {
-        if (data[k] !== undefined) state[k] = data[k];
-      });
-      localRev = data._rev || 0;
-    }
+    const remoto = await leerRemoto((r) => getDoc(r), false);
+    const data = remoto.data;
+    Object.keys(state).forEach(k => {
+      if (data[k] !== undefined) state[k] = data[k];
+    });
+    localRev = remoto.rev;
     showLoadingOverlay(false);
     startRealtimeSync();
     // Inicializar UI
@@ -2490,9 +2523,9 @@ async function doSave() {
     const stateClean = JSON.parse(JSON.stringify(state));
     let merged = null, newRev = 0;
     await runTransaction(db, async (tx) => {
-      const snap = await tx.get(DOC_REF);
-      const remote = snap.exists() ? snap.data() : {};
-      const remoteRev = remote._rev || 0;
+      const r = await leerRemoto((ref) => tx.get(ref), true);
+      const remote = r.data;
+      const remoteRev = r.rev;
       let out = stateClean;
       merged = null;
       if (remoteRev !== localRev) {
@@ -2501,7 +2534,11 @@ async function doSave() {
         merged = out;
       }
       newRev = remoteRev + 1;
-      tx.set(DOC_REF, { ...out, _rev: newRev });
+      const limpio = {};
+      Object.keys(state).forEach(k => { if (out[k] !== undefined) limpio[k] = out[k]; });
+      const partes = partirTexto(JSON.stringify(limpio));
+      partes.forEach((c, i) => tx.set(PARTE_REF(i), { c, rev: newRev }));
+      tx.set(META_REF, { _rev: newRev, parts: partes.length, updated: new Date().toISOString() });
     });
     localRev = newRev;
     if (merged) {
@@ -2551,14 +2588,17 @@ function rerenderActivePage() {
 
 // Escucha cambios hechos desde otros dispositivos y los aplica en vivo
 function startRealtimeSync() {
-  onSnapshot(DOC_REF, (snap) => {
+  onSnapshot(META_REF, async (snap) => {
     if (!snap.exists() || snap.metadata.hasPendingWrites) return;
-    const data = snap.data();
-    const rev = data._rev || 0;
+    const rev = snap.data()._rev || 0;
     if (rev <= localRev) return;          // es lo mío o más viejo
     if (saving || dirty) return;          // tengo cambios propios: la transacción los une al guardar
+    let remoto;
+    try { remoto = await leerRemoto((r) => getDoc(r), false); } catch (e) { console.error('Sync en vivo:', e); return; }
+    if (remoto.rev <= localRev || saving || dirty) return;
+    const data = remoto.data;
     Object.keys(state).forEach(k => { if (data[k] !== undefined) state[k] = data[k]; });
-    localRev = rev;
+    localRev = remoto.rev;
     rerenderActivePage();
     const now = Date.now();
     if (now - lastSyncToast > 4000) { showToast('🔄 Datos actualizados desde otro dispositivo'); lastSyncToast = now; }

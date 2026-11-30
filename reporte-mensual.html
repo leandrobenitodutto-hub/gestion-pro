@@ -173,8 +173,15 @@ window.cargarDatos = async function() {
   if (!MES) return setStatus('Elegí un mes', false);
   setStatus('Cargando datos de Firebase...');
   try {
-    const snap = await getDoc(doc(db,'gestion-pro','data'));
-    S = snap.data();
+    // Los datos se guardan partidos en varios documentos (gestion-pro/data_v2 + data_v2_p0..N)
+    const meta = await getDoc(doc(db,'gestion-pro','data_v2'));
+    if (meta.exists()) {
+      const n = meta.data().parts || 0;
+      const partes = await Promise.all([...Array(n).keys()].map(i => getDoc(doc(db,'gestion-pro','data_v2_p'+i))));
+      S = JSON.parse(partes.map(p => p.exists() ? (p.data().c||'') : '').join('') || '{}');
+    } else {
+      S = (await getDoc(doc(db,'gestion-pro','data'))).data();
+    }
     setStatus('✓ Datos cargados correctamente');
     renderPreview();
     document.getElementById('preview').style.display='block';
